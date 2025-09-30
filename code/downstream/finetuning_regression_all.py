@@ -1,0 +1,544 @@
+#%%
+import os
+import sys
+import re
+import csv
+import logging
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+import argparse
+import numpy as np
+import matplotlib.pyplot as plt
+import wfdb
+from sklearn.metrics import roc_curve, auc as auc_sk
+from scipy import stats
+from helpers import ci_bounds, save_metrics_to_csv_regression, save_fold_roc_metrics
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from torch.optim.lr_scheduler import ExponentialLR
+from timm.scheduler import CosineLRScheduler
+
+from collections import defaultdict
+
+# Append parent directory to sys.path for module imports
+current_dir = os.getcwd()
+parent_dir = os.path.abspath(os.path.join(current_dir, ".."))
+sys.path.append(parent_dir)
+
+# Project-specific imports
+from ecg_data_250Hz import *
+from engine_training import *
+from models import load_encoder
+from linear_probe_utils import (
+    features_dataloader,
+    train_regression,
+    Finetune_Regression, 
+    SimpleLinearRegression, 
+    concordance_correlation_coefficient
+)
+from augmentation import *
+
+#%%
+
+
+def parse():
+    parser = argparse.ArgumentParser("ECG downstream training")
+
+    parser.add_argument(
+        "--ckpt_dir",
+        default="../weights/multiblock_epoch100.pth",
+        type=str,
+        metavar="PATH",
+        help="pretrained encoder checkpoint",
+    )
+
+    parser.add_argument(
+        "--output_dir",
+        default="./output/linear_eval",
+        type=str,
+        metavar="PATH",
+        help="output directory",
+    )
+
+    parser.add_argument(
+        "--dropout",
+        default=0.2,  
+        type=float,
+        help=0.0,
+    )
+    parser.add_argument(
+        "--batch_size",
+        default=128,  
+        type=int,
+    )
+    parser.add_argument(
+        "--learning_rate",
+        default=0.0001,  
+        type=float,
+    )
+    parser.add_argument(
+        "--learning_rate_ft",
+        default=0.000005,  
+        type=float,
+    )
+    parser.add_argument(
+        "--min_lr",
+        default=0.5,  
+        type=float,
+    )
+    parser.add_argument(
+        "--num_epochs",
+        default=10,  
+        type=int,
+    )
+    parser.add_argument(
+        "--num_warmup_epochs",
+        default=150,  
+        type=int,
+    )
+    parser.add_argument(
+        "--test_on", default="all", type=str, help="do we test on all data or just a subset?"
+    )
+    parser.add_argument(
+        "--lr_ft_decay",
+        default=0.99,  
+        type=float,
+    )
+    parser.add_argument(
+        "--drop_path",
+        default=0.2,  
+        type=float,
+    )
+    parser.add_argument(
+        "--weight_decay",
+        default=0.005,  
+        type=float,
+        help = 'weight decay of optimizer'
+    )
+    parser.add_argument(
+        "--task", default="regression", type=str, help="downstream task"
+    )
+    parser.add_argument(
+        "--validation", default="crossval", type=str, help="crossvalidation or bootstrapping"
+    )
+
+
+    # Use parse_known_args instead of parse_args
+    args, unknown = parser.parse_known_args()
+
+    with open(
+        os.path.realpath(f"../configs/downstream/linear_eval/linear_eval_ejepa.yaml"),
+        "r",
+    ) as f:
+        config = yaml.load(f, Loader=yaml.FullLoader)
+
+    for k, v in vars(args).items():
+        if v:
+            config[k] = v
+
+    return config
+
+
+
+#%%
+def main(config):
+
+    os.makedirs(config["output_dir"], exist_ok=True)
+    current_time = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    # Create log filename with current time
+    ckpt_name = os.path.splitext(os.path.basename(config["ckpt_dir"]))[0]
+    log_filename = os.path.join(
+        config["output_dir"],
+        f"log_{ckpt_name}_{config['task']}_{current_time}.txt",
+    )
+    # Configure logging
+    logging.basicConfig(
+        filename=log_filename,
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(message)s",
+    )
+
+    # Log the config dictionary
+    logging.info("Configuration:")
+    logging.info(yaml.dump(config, default_flow_style=False))
+
+    #%%
+    seed = 42
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    #%%
+    # Initialize TensorBoard writer
+    run_name = (
+        f"FT_ckpt_{ckpt_name}_"
+        f"data"
+    )
+
+    #%%
+    project_root = Path(__file__).resolve().parents[2]
+
+    csv_base = project_root / "csv" / "csv_ft_regression"
+    csv_dir = csv_base / run_name
+    csv_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = csv_dir / f"metrics_{ckpt_name}.csv"
+
+    #%%
+    #### define empty lists where metrics will be saved
+
+    Fold_mean_r2 = []
+    Fold_mean_pearson = []
+    Fold_mean_ccc = []
+    Fold_mean_rmse = []
+    Fold_mean_mae = []
+
+    #%%
+    ### load the data ###
+    data_path = project_root / "data" / "DATA_250_old" / "training_data_250"
+
+    ID = torch.load(os.path.join(data_path, "IDs_train.pt"), weights_only=False)
+    ID = [s.lstrip('0') for s in ID]
+    ID = [s.replace('.pt', '') for s in ID]
+    ID = np.array(ID)
+
+    waves = torch.load(os.path.join(data_path,  "ecgs_train.pt"))
+    volumes = torch.load(os.path.join(data_path, "IS_size_train.pt"), weights_only=False)
+    ### where are volume values not NONE
+    not_none_indices = [i for i, t in enumerate(volumes) if t is not None]
+
+
+    print("Indices where element is NOT None:", not_none_indices)
+    volumes = torch.stack([t for t in volumes if t is not None])
+    labels = torch.load(os.path.join(data_path, "mvo_train.pt"))
+
+    ###### index given data by indices where infarct sizes are not NONE 
+    labels = labels[not_none_indices]
+    ID = ID[not_none_indices]
+    waves = waves[not_none_indices]
+
+    print('shape of ecgs, ', waves.shape, flush = True) 
+    print('shape of ids, ', len(ID), flush = True) 
+    print('shape of labels, ', volumes.shape, flush = True) 
+
+
+    #%%
+    # === Create patient dictionary for splits from ID only
+    patients = defaultdict(list)
+    for i, fname in enumerate(ID):
+        pid, time_str = fname.replace('.pt', '').split('_')
+        label = volumes[i]
+        time_val = float(time_str)
+        ## consists of: 'Pat_ID', [(Pat_ID_time.pt, time, label),....]
+        patients[pid].append((fname, time_val, label))
+
+    print(f"Patient count: {len(patients)}", flush=True)
+    #%%
+    # === Bootstrap/Crossval splits 
+    patient_ids = list(patients.keys())
+    patient_labels = [(patients[pid][0][-1]) for pid in patient_ids]
+    splits = crossval_split_ids_regression(patients, patient_ids, patient_labels, n_folds=5, seed = 24)
+    #%%
+    # === Define transforms ===
+    aug = {
+        "rand_augment": {
+            "use": True,
+            "kwargs": {
+                "op_names": ["shift", "cutout", "drop", "flip", "erase", "sine", "partial_sine", "partial_white_noise"],
+                "level": 10,
+                "num_layers": 2,
+                "prob": 0.5,
+            },
+        },
+        "train_transforms": [
+            {"highpass_filter": {"fs": 250, "cutoff": 0.67}},
+            {"lowpass_filter": {"fs": 250, "cutoff": 40}},
+        ],
+        "eval_transforms": [
+            {"highpass_filter": {"fs": 250, "cutoff": 0.67}},
+            {"lowpass_filter": {"fs": 250, "cutoff": 40}},
+        ],
+    }
+
+    train_transforms = get_transforms_from_config(aug["train_transforms"])
+    if aug["rand_augment"]["use"]:
+        print("We use RandAug", flush=True)
+        randaug = get_rand_augment_from_config(aug["rand_augment"]["kwargs"])
+        train_transforms.append(randaug)
+    train_transforms = Compose(train_transforms + [ToTensor()])
+    test_transforms = Compose(get_transforms_from_config(aug["eval_transforms"]) + [ToTensor()])
+
+    #%%
+    ## now we loop over created folds
+    fold = 0
+    for fold_idx, (train_ids, val_ids, test_ids) in enumerate(splits):
+        fold += 1
+
+        # Initialize empty lists before training loop
+        All_probs, All_targets = [], []
+        # Create training, validation and test folds
+        train_mask = [id_str in train_ids for id_str in ID]
+        val_mask   = [id_str in val_ids   for id_str in ID]
+        test_mask  = [id_str in test_ids  for id_str in ID]
+
+        # Slice the data
+        ids_train, waves_train, labels_train = np.array(ID)[train_mask], waves[train_mask], volumes[train_mask]
+        ids_val, waves_val, labels_val     = np.array(ID)[val_mask], waves[val_mask], volumes[val_mask]
+        ids_test, waves_test, labels_test   = np.array(ID)[test_mask], waves[test_mask], volumes[test_mask]
+
+      #  plot_label_distribution(labels_train, labels_val, labels_test, save_path=f"./label_distribution_{fold}.png")
+
+
+
+        print(f"Fold {fold_idx+1}: Train={len(waves_train)}, Val={len(waves_val)}, Test={len(waves_test)})")
+        print(len(labels_test), flush = True)
+
+        # Assume args.data_percentage exists and is a float in (0, 1] 
+
+        ### take only eight leads
+        waves_train = np.concatenate(
+            (waves_train[:, :2, :], waves_train[:, 6:, :]), axis=1
+        )
+        waves_val = np.concatenate(
+            (waves_val[:, :2, :], waves_val[:, 6:, :]), axis=1)
+        waves_test = np.concatenate(
+            (waves_test[:, :2, :], waves_test[:, 6:, :]), axis=1
+        )
+        #%%
+        ### we save the testing data 
+        if config['validation'] == 'crossval':
+            # Directory to save
+            save_dir = project_root / "data_regression" / "INPUT_FT" / f"All_{ckpt_name}"
+            save_dir.mkdir(parents=True, exist_ok=True)
+
+            data_to_save = {
+                'ecgs_test': waves_test,
+                'mvo_test': labels_test,
+                'id_test': ids_test
+            }
+
+            # Path for this fold
+            input_save_path = save_dir / f"input_fold_{fold}.pt"
+
+            # Save with PyTorch
+            torch.save(data_to_save, input_save_path)
+
+            print(f"Inputs saved to {input_save_path}", flush = True)
+
+        print('shape of training data after subsampling', waves_train.shape, flush = True)
+        
+
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        ### loading pretrained encoder ###
+        logging.info(f"Loading encoder from {config['ckpt_dir']}...")
+        print(f"Loading encoder from {config['ckpt_dir']}...")
+        encoder, embed_dim = load_encoder(ckpt_dir=config["ckpt_dir"], drop_path_rate=config['drop_path'], drop_rate=0.0)
+        encoder = encoder.to(device)
+        ### freeze the encoder for linear probing
+        encoder.eval()
+        for param in encoder.parameters():
+            param.requires_grad = False
+
+
+        num_workers = config["dataloader"]["num_workers"]
+
+        print('shape after subsampling, ', waves_train.shape, flush = True)
+            
+
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+        #### we load the dataset for linear probing , no augmentations used
+        train_dataset = ECGDataset(waves_train, labels_train.float(), regression=True, transform=train_transforms)
+        val_dataset = ECGDataset(waves_val, labels_val.float(), regression=True, transform=test_transforms)
+        test_dataset = ECGDataset(waves_test, labels_test.float(), regression=True, transform=test_transforms)
+        bs = config["batch_size"]
+
+        train_loader = DataLoader(
+            train_dataset, batch_size=bs, shuffle=True, num_workers=num_workers
+        )
+        val_loader = DataLoader(
+            val_dataset, batch_size=bs, shuffle=True, num_workers=num_workers
+        )
+        test_loader = DataLoader(
+            test_dataset, batch_size=bs, shuffle=False, num_workers=num_workers
+        )
+
+        train_loader_linear = features_dataloader(
+            encoder, train_loader, batch_size=bs, shuffle=True, device=device
+        )
+        val_loader_linear = features_dataloader(
+            encoder, val_loader, batch_size=bs, shuffle=False, device=device
+        )
+        test_loader_linear = features_dataloader(
+            encoder, test_loader, batch_size=bs, shuffle=False, device=device
+        )
+
+        #### ---- training settings ----- ###
+        num_epochs_linear = config["num_warmup_epochs"]
+        num_epochs = config["num_epochs"]
+        lr = config["learning_rate"]
+        lr_ft = config["learning_rate_ft"]
+        print('learning rates, ', lr, lr_ft, flush = True)
+
+        ## ---- decay for exponential moving average in finetuning ---- ###
+        decay = config['lr_ft_decay']
+
+        ####---- loss function for classifcation --- ###
+        criterion = (
+            nn.MSELoss()
+        )
+
+        ### define linear classifier ###
+
+        # Create the linear regression head and full model
+        linear_model = SimpleLinearRegression(embed_dim).to(device)
+        optimizer = optim.AdamW(linear_model.parameters(), lr=lr)
+        iterations_per_epoch = len(train_loader_linear)
+        scheduler = CosineLRScheduler(
+            optimizer,
+            t_initial=num_epochs * iterations_per_epoch,
+            cycle_mul=1,
+            lr_min=config["learning_rate"] * 0.1,
+            cycle_decay=0.1,
+            warmup_lr_init=config["learning_rate"] * 0.1,
+            warmup_t=3,
+            cycle_limit=1,
+            t_in_epochs=True,
+        )
+
+        rmse, mae, r2, pearson_r, all_outputs, all_labels  = train_regression(
+            num_epochs_linear,
+            linear_model,
+            optimizer,
+            criterion,
+            scheduler,
+            train_loader_linear,
+            val_loader_linear,
+            test_loader_linear,
+            device,
+            print_every=True,
+            writer = None
+        )
+
+
+
+        ### now the finetuning starts 
+        print("\nPhase 2: Fine-tuning encoder and regressor together...", flush=True)
+        # Unfreeze encoder
+        for param in encoder.parameters():
+            param.requires_grad = True
+
+        # Create full model: encoder + classifier
+        full_model = Finetune_Regression(encoder, linear_model).to(device)
+    
+        # New optimizer: encoder gets tiny LR, classifier keeps original LR
+        optimizer = optim.AdamW([
+            {'params': encoder.parameters(), 'lr': lr_ft},
+            {'params': linear_model.parameters(), 'lr': lr}],
+            betas=(0.9, 0.95),
+            weight_decay=config["weight_decay"]
+        )    
+
+        scheduler = CosineLRScheduler(
+            optimizer,
+            t_initial=num_epochs * iterations_per_epoch,
+            cycle_mul=1,
+            lr_min=config["learning_rate"] * 0.1,
+            cycle_decay=0.1,
+            warmup_lr_init=config["learning_rate"] * 0.1,
+            warmup_t=3,
+            cycle_limit=1,
+            t_in_epochs=True,
+        )
+
+        log_dir = project_root / "TENSORBOARD_regression" / run_name
+        log_dir.mkdir(parents=True, exist_ok=True)        
+        fold_log_dir = Path(log_dir) / f"fold_{fold}_drop_path_{config['drop_path']}_lr_ft_{lr_ft}_{bs}_warmup_{config['num_warmup_epochs']}_epochs_{num_epochs}_exp_decay_{decay}_augmentations_scheduler_changed_adam_new"
+        writer = SummaryWriter(log_dir=str(fold_log_dir))
+        writer.flush()
+
+
+        rmse, mae, r2, pearson_r, all_outputs, all_labels  = train_regression(
+            num_epochs,
+            full_model,
+            optimizer,
+            criterion,
+            scheduler,
+            train_loader,
+            val_loader,
+            test_loader,
+            device,
+            print_every=True,
+            writer = writer,
+        )
+
+
+        weight_dir = project_root / "WEIGHTS_regression" / f"FT_all_{ckpt_name}"
+        weight_dir.mkdir(parents=True, exist_ok=True)
+        model_save_path = weight_dir / f"weights_fold_{fold}.pth"
+
+        # Get the full state dict
+        full_state_dict = full_model.state_dict()
+
+        # Extract just the encoder weights (with 'encoder.' stripped)
+        encoder_state_dict = {
+            k.replace("encoder.", ""): v
+            for k, v in full_state_dict.items()
+            if k.startswith("encoder.")
+        }
+
+        # Save both the full model and the encoder separately
+        torch.save({
+            "full_model": full_state_dict,
+            "encoder": encoder_state_dict
+        }, model_save_path)
+
+        print(f"Full model and encoder weights saved to {model_save_path}", flush=True)
+
+        # Set the model to evaluation mode
+        full_model.eval()
+
+        #### append predictions and ground truth ####       
+        All_probs.append(all_outputs)
+        All_targets.append(all_labels)
+
+        logging.info(f"R2: {r2:.3f}, Pearson r: {pearson_r:.3f}, CCC: {concordance_correlation_coefficient(all_labels, all_outputs):.3f}")
+        print(f"R2: {r2:.3f}, Pearson r: {pearson_r:.3f}, CCC: {concordance_correlation_coefficient(all_labels, all_outputs):.3f}")
+
+        # Collect fold-wise metrics
+        Fold_mean_r2.append(r2)
+        Fold_mean_pearson.append(pearson_r)
+        Fold_mean_ccc.append(concordance_correlation_coefficient(all_labels, all_outputs))
+        Fold_mean_rmse.append(rmse)
+        Fold_mean_mae.append(mae)
+
+        print(Fold_mean_r2, flush=True)
+        print("length of the list is ", len(Fold_mean_r2), flush=True)
+        print("mean R2 over the folds: ", np.mean(Fold_mean_r2), flush=True)
+
+        save_metrics_to_csv_regression(
+            fold=fold,
+            Fold_mean_r2=Fold_mean_r2,
+            Fold_mean_pearson=Fold_mean_pearson,
+            Fold_mean_ccc=Fold_mean_ccc,
+            Fold_mean_rmse=Fold_mean_rmse,
+            Fold_mean_mae=Fold_mean_mae,
+            csv_path=csv_path,
+            ci_bounds=ci_bounds
+        )
+        writer.flush()
+
+
+if __name__ == "__main__":
+    config = parse()
+
+    main(config)
+
